@@ -31,6 +31,17 @@ user. Do not leave it sitting.
 Write the job so a fresh agent with no context can finish it: say what, where, and how to
 verify. Give recurring or retryable work a `--key` so re-adding it never creates a duplicate.
 
+## Repeating work
+
+```sh
+hop add "Lights bright green" -q auto -r leds --every daily@07:00   # queues a fresh job each slot
+#   --every: daily@07:00 | weekdays@07:00 | mon,thu@09:30 | hourly | 15m, 2h, 1d   (--tz ZONE, --now, --overlap)
+hop repeat ls | show <id> | pause <id> | resume <id> | rm <id> | run <id>
+```
+
+`--every` can't be combined with `--at`, `--after` or `--key`. Tools: `hop_repeat_add`, `hop_repeat_list`,
+`hop_repeat_pause`, `hop_repeat_resume`, `hop_repeat_remove`, `hop_repeat_run`.
+
 ## Taking work on
 
 ```sh

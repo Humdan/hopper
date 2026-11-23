@@ -120,7 +120,7 @@ def serve(hop: Hopper, host: str = "127.0.0.1", port: int = 8770, no_auth: bool 
                 args["worker"] = w if w.startswith(f"{name}/") else f"{name}/{w}"
             if op in ACTOR_OPS:
                 args["actor"] = name
-            if op == "add" and not args.get("source"):
+            if op in ("add", "repeat_add") and not args.get("source"):
                 args["source"] = name
             try:
                 with lock:
@@ -241,7 +241,7 @@ def serve(hop: Hopper, host: str = "127.0.0.1", port: int = 8770, no_auth: bool 
         while not stop.wait(housekeeping_s):
             try:
                 with lock:
-                    hop.stats()  # reaps expired leases
+                    hop.stats()  # reaps expired leases and queues repeating jobs that came due
                     hop.flush()
                 failing = 0
             except Exception as exc:  # keep serving; report and try again next tick

@@ -83,6 +83,42 @@ The CLI wears the Hopper yellow (`#FFD60A`) and the rabbit. Colors follow the us
 to turn them off, `FORCE_COLOR=1` to keep them when piping; they use truecolor where the terminal supports it and fall
 back to 256 and 16 colors. The rabbit is drawn in braille characters, so it needs a UTF-8 terminal.
 
+## Repeating jobs
+
+Add `--every` to `hop add` and the job becomes a template: instead of queuing now, Hopper queues a fresh
+ordinary job on every slot. Daily at 7am, a job for whichever worker has the `leds` capability:
+
+```sh
+hop add "Lights bright green" -q auto -r leds --every daily@07:00
+```
+
+| `--every` | runs |
+|---|---|
+| `daily@07:00` | every day at 07:00 |
+| `weekdays@07:00` | Monday to Friday |
+| `mon,thu@09:30` | the days you name (`mon tue wed thu fri sat sun`) |
+| `hourly` | at the top of every hour |
+| `15m`, `2h`, `1d` | a plain interval |
+
+Clock times are local to the schedule's zone (`--tz America/Chicago`; default: `timezone` in the config, else the
+machine's own), and stay put through daylight-saving changes: a 07:00 job is still 07:00. Every job it creates
+carries the same fields, a key naming its slot (so one slot never queues twice) and a `from_schedule` entry in
+`hop show --history`. If Hopper was down it queues one job when it returns, not a backlog; if the previous run is
+still open the slot is skipped (`--overlap` queues it anyway). `--now` also queues one job at creation. The
+options that only make sense for a single job (`--at`, `--after`, `--key`) are refused with `--every`.
+
+```sh
+hop repeat ls               # id, schedule, title, next run
+hop repeat show <id>        # settings and recent runs
+hop repeat pause <id>       # and: resume, rm
+hop repeat run <id>         # queue one job now; the schedule doesn't move
+```
+
+Remote clients and agents get the same through the HTTP API (`repeat_add`, `repeat_list`, `repeat_show`,
+`repeat_pause`, `repeat_resume`, `repeat_remove`, `repeat_run`) and the MCP tools `hop_repeat_add`,
+`hop_repeat_list`, `hop_repeat_pause`, `hop_repeat_resume`, `hop_repeat_remove`, `hop_repeat_run`. Due jobs are queued
+by `hop serve` and whenever a worker claims, so repeats work with or without a server.
+
 ## Time and cost
 
 Every job belongs to a **project**: `-P/--project`, or by default `$HOPPER_PROJECT` or the
@@ -180,7 +216,6 @@ Optional, off unless configured ([docs/channels.md](docs/channels.md)):
 
 v0.3 adds projects, per-run time and cost tracking, and `hop report`. v0.2 adds channels
 (Telegram, WhatsApp), media job types and `hop relay`. v0.1: the core model, CLI, MCP, HTTP and runner are complete and tested (`python -m
-unittest discover -s tests -t .`). Next: a Postgres backend for large deployments, a web view,
-recurring jobs.
+unittest discover -s tests -t .`). Repeating jobs (`--every`) are built in. Next: a Postgres backend for large deployments.
 
 MIT licensed.

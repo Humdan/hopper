@@ -126,6 +126,46 @@ TOOLS = [
             **_JOB, "priority": {"type": ["string", "integer"]}}},
     },
     {
+        "name": "hop_repeat_add",
+        "description": "Make a job repeat. Same fields as hop_add, plus every: daily@07:00, weekdays@07:00, "
+                       "a day list like mon,thu@09:30, hourly, or an interval such as 15m, 2h, 1d. Nothing is "
+                       "queued now (unless run_now); a fresh job is queued on every slot. Clock times are in tz "
+                       "(default: the server's configured zone). A slot is skipped while the previous run is "
+                       "still open, unless allow_overlap is true.",
+        "inputSchema": {"type": "object", "required": ["title", "every"], "properties": {
+            "title": _S, "body": _S, "done_when": _S, "every": _S,
+            "priority": {"type": ["string", "integer"]}, "queue": _S,
+            "requires": {**_ARR, "description": "Capabilities a worker needs, e.g. [\"leds\"]"},
+            "tags": _ARR, "reply_to": _S, "timeout": _S, "max_attempts": {"type": "integer"},
+            "project": _S, "tz": {**_S, "description": "IANA zone for clock times, e.g. America/Chicago"},
+            "allow_overlap": {"type": "boolean"}, "run_now": {"type": "boolean"}}},
+    },
+    {
+        "name": "hop_repeat_list",
+        "description": "List repeating jobs: id, schedule, title, next run, whether enabled.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "hop_repeat_pause",
+        "description": "Pause a repeating job; it queues nothing until resumed.",
+        "inputSchema": {"type": "object", "required": ["schedule_id"], "properties": {"schedule_id": _S}},
+    },
+    {
+        "name": "hop_repeat_resume",
+        "description": "Resume a paused repeating job from its next slot (missed slots are not made up).",
+        "inputSchema": {"type": "object", "required": ["schedule_id"], "properties": {"schedule_id": _S}},
+    },
+    {
+        "name": "hop_repeat_remove",
+        "description": "Delete a repeating job. Jobs it already queued are left alone.",
+        "inputSchema": {"type": "object", "required": ["schedule_id"], "properties": {"schedule_id": _S}},
+    },
+    {
+        "name": "hop_repeat_run",
+        "description": "Queue one job from a repeating job right now, without changing its schedule.",
+        "inputSchema": {"type": "object", "required": ["schedule_id"], "properties": {"schedule_id": _S}},
+    },
+    {
         "name": "hop_report",
         "description": "Time and money spent on finished work: jobs, retries, wait and run time, cost "
                        "and tokens, grouped by project (default), queue, worker, day or week. since/until: "
@@ -158,6 +198,14 @@ def _call(hop, name: str, args: dict, worker: str):
         if "project" not in a:
             a["project"] = default_project()
         return hop.add(**a)
+    if name == "hop_repeat_add":
+        if "project" not in a:
+            a["project"] = default_project()
+        return hop.repeat_add(**a)
+    if name == "hop_repeat_list":
+        return hop.repeat_list()
+    if name in ("hop_repeat_pause", "hop_repeat_resume", "hop_repeat_remove", "hop_repeat_run"):
+        return getattr(hop, name[4:])(**a)
     if name == "hop_list":
         return hop.list(**a)
     if name == "hop_show":

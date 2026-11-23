@@ -12,6 +12,7 @@ import socket
 import sqlite3
 from contextlib import contextmanager
 
+from . import schedule as sched
 from . import sinks
 from .config import Config, load as load_config
 from .util import (ALL_STATES, OPEN_STATES, TERMINAL_STATES, HopperError, alert, new_id, now,
@@ -127,6 +128,32 @@ CREATE TABLE IF NOT EXISTS pulses (
   worker TEXT NOT NULL,
   text   TEXT NOT NULL
 );
+
+-- Repeating jobs: each row turns into one ordinary job whenever next_run_at comes due.
+CREATE TABLE IF NOT EXISTS schedules (
+  id            TEXT PRIMARY KEY,
+  spec          TEXT NOT NULL,
+  title         TEXT NOT NULL,
+  body          TEXT NOT NULL DEFAULT '',
+  done_when     TEXT,
+  queue         TEXT NOT NULL DEFAULT 'default',
+  priority      INTEGER NOT NULL DEFAULT 50,
+  requires      TEXT NOT NULL DEFAULT '[]',
+  tags          TEXT NOT NULL DEFAULT '[]',
+  project       TEXT,
+  source        TEXT,
+  reply_to      TEXT,
+  timeout       REAL NOT NULL DEFAULT 900,
+  max_attempts  INTEGER NOT NULL DEFAULT 3,
+  tz            TEXT NOT NULL,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  allow_overlap INTEGER NOT NULL DEFAULT 0,
+  meta          TEXT NOT NULL DEFAULT '{}',
+  last_run_at   REAL,
+  next_run_at   REAL,
+  created_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS schedules_due ON schedules(next_run_at) WHERE enabled = 1;
 
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
@@ -501,6 +528,172 @@ class Hopper:
             self._event(db, job_id, "retried", actor)
             return self._get(db, job_id)
 
+    # ── repeating jobs ─────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _sched(r) -> dict | None:
+        d = _row(r)
+        if d is not None:
+            d["enabled"] = bool(d["enabled"])
+            d["allow_overlap"] = bool(d["allow_overlap"])
+        return d
+
+    def _get_sched(self, db, schedule_id: str) -> dict:
+        s = self._sched(db.execute("SELECT * FROM schedules WHERE id = ?", (schedule_id,)).fetchone())
+        if s is None:
+            raise HopperError(f"no repeating job {schedule_id}")
+        return s
+
+    def _job_from_schedule(self, db, s: dict, slot_ts: float, manual: bool = False) -> dict:
+        """Insert one ordinary job for a schedule. The key names the slot, so the same slot
+        can never queue twice while its job is open."""
+        slot = sched.slot_key(slot_ts, s["tz"])
+        who = f"schedule:{s['id']}"
+        job = self._insert(db, s["title"], s["body"], queue=s["queue"], priority=s["priority"],
+                           requires=s["requires"], tags=s["tags"], source=s["source"] or who,
+                           reply_to=s["reply_to"], key=f"{who}:{slot}", max_attempts=s["max_attempts"],
+                           timeout=s["timeout"], done_when=s["done_when"],
+                           meta={**s["meta"], "schedule": s["id"], "slot": slot},
+                           actor=who, project=s["project"])
+        if not job.get("deduplicated"):
+            self._event(db, job["id"], "from_schedule", who, schedule=s["id"], spec=s["spec"],
+                        slot=slot, **({"manual": True} if manual else {}))
+        return job
+
+    def _materialize(self, db, t: float | None = None) -> int:
+        """Queue a job for every repeating job that has come due. Returns how many were queued.
+
+        At most one job per schedule per call, however many slots were missed (no backlog after
+        downtime). The next run always moves to the first slot after now, and it moves in the same
+        transaction that queues the job, so a repeated tick cannot queue the slot twice."""
+        t = now() if t is None else t
+        made = 0
+        due = db.execute("SELECT * FROM schedules WHERE enabled = 1 AND next_run_at IS NOT NULL "
+                         "AND next_run_at <= ? ORDER BY next_run_at", (t,)).fetchall()
+        for r in due:
+            s = self._sched(r)
+            slot = s["next_run_at"]
+            try:
+                upcoming = sched.next_after(s["spec"], s["tz"], slot, t)
+            except HopperError as exc:   # can't tell when it is next due: stop it rather than loop
+                db.execute("UPDATE schedules SET enabled = 0 WHERE id = ?", (s["id"],))
+                alert(f"hopper:schedule:{s['id']}", f"repeating job {s['id']} ({s['title']}) was paused: {exc}")
+                continue
+            ran = False
+            open_job = None if s["allow_overlap"] else db.execute(
+                f"SELECT id FROM jobs WHERE status IN ({','.join('?' * len(OPEN_STATES))}) "
+                "AND json_extract(meta, '$.schedule') = ? LIMIT 1", (*OPEN_STATES, s["id"])).fetchone()
+            if open_job:
+                self._event(db, open_job[0], "repeat_skipped", "hopper", schedule=s["id"],
+                            slot=sched.slot_key(slot, s["tz"]), reason="the previous run is still open")
+            else:
+                try:
+                    job = self._job_from_schedule(db, s, slot)
+                except HopperError as exc:   # e.g. its reply_to is no longer allowed; the rest still run
+                    alert(f"hopper:schedule:{s['id']}", f"repeating job {s['id']} ({s['title']}) "
+                                                        f"could not queue a job: {exc}")
+                else:
+                    ran = not job.get("deduplicated")
+            made += ran
+            db.execute("UPDATE schedules SET next_run_at = ?, last_run_at = CASE WHEN ? THEN ? "
+                       "ELSE last_run_at END WHERE id = ?", (upcoming, ran, t, s["id"]))
+        return made
+
+    def repeat_add(self, title: str, body: str = "", *, every: str, queue: str = "default",
+                   priority=None, requires=None, tags=None, source: str | None = None,
+                   reply_to: str | None = None, max_attempts: int = 3, timeout="15m",
+                   done_when: str | None = None, project: str | None = None, tz: str | None = None,
+                   allow_overlap: bool = False, run_now: bool = False, actor: str | None = None,
+                   type: str | None = None, input: dict | None = None) -> dict:
+        """Create a repeating job: a job template that is queued again on every slot of `every`
+        (see hopper/schedule.py for the forms). Nothing is queued now unless `run_now` is set.
+        `tz` names the zone clock times are read in (default: config timezone, else this machine's)."""
+        title = (title or "").strip()
+        if not title:
+            raise HopperError("a repeating job needs a title")
+        spec = sched.parse_spec(every)["spec"]
+        tz = tz or self.cfg.timezone or sched.local_zone_name()
+        sched.zone(tz)
+        if int(max_attempts) < 1:
+            raise HopperError("max_attempts must be at least 1")
+        timeout_s = parse_duration(timeout)
+        if timeout_s < 5:
+            raise HopperError("timeout must be at least 5 seconds")
+        reply_to = sinks.validate(reply_to, self.cfg)
+        prio = parse_priority(priority)
+        meta: dict = {}
+        if type:
+            from .media import TYPES
+            if type not in TYPES:
+                raise HopperError(f"unknown job type {type!r}; known: {', '.join(TYPES)}")
+            meta = {"type": type, "input": input or {}}
+            requires = sorted(set(_list(requires)) | {f"media.{type}"})
+        t = now()
+        sid = new_id("s")
+        with self._tx() as db:
+            db.execute(
+                "INSERT INTO schedules(id, spec, title, body, done_when, queue, priority, requires, tags,"
+                " project, source, reply_to, timeout, max_attempts, tz, enabled, allow_overlap, meta,"
+                " next_run_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?)",
+                (sid, spec, title, body or "", done_when, queue, prio, json.dumps(_list(requires)),
+                 json.dumps(_list(tags)), (project or "").strip() or None, source or actor, reply_to,
+                 timeout_s, int(max_attempts), tz, 1 if allow_overlap else 0, json.dumps(meta),
+                 sched.next_run(spec, tz, t), t))
+            s = self._get_sched(db, sid)
+            job = None
+            if run_now:
+                job = self._job_from_schedule(db, s, t, manual=True)
+                db.execute("UPDATE schedules SET last_run_at = ? WHERE id = ?", (t, sid))
+                s = self._get_sched(db, sid)
+        if job:
+            s["job"] = job
+        why = self.unserved(s["queue"], s["requires"])
+        if why:
+            s["warnings"] = [why]
+        return s
+
+    def repeat_list(self) -> list[dict]:
+        return [self._sched(r) for r in self._db.execute(
+            "SELECT * FROM schedules ORDER BY enabled DESC, next_run_at, created_at").fetchall()]
+
+    def repeat_show(self, schedule_id: str) -> dict:
+        s = self._get_sched(self._db, schedule_id)
+        s["recent_jobs"] = [dict(r) for r in self._db.execute(
+            "SELECT id, status, created_at FROM jobs WHERE json_extract(meta, '$.schedule') = ? "
+            "ORDER BY created_at DESC LIMIT 5", (schedule_id,))]
+        return s
+
+    def repeat_pause(self, schedule_id: str) -> dict:
+        with self._tx() as db:
+            self._get_sched(db, schedule_id)
+            db.execute("UPDATE schedules SET enabled = 0 WHERE id = ?", (schedule_id,))
+            return self._get_sched(db, schedule_id)
+
+    def repeat_resume(self, schedule_id: str) -> dict:
+        """Start it again from the next slot; slots missed while paused are not made up."""
+        with self._tx() as db:
+            s = self._get_sched(db, schedule_id)
+            db.execute("UPDATE schedules SET enabled = 1, next_run_at = ? WHERE id = ?",
+                       (sched.next_run(s["spec"], s["tz"], now()), schedule_id))
+            return self._get_sched(db, schedule_id)
+
+    def repeat_remove(self, schedule_id: str) -> dict:
+        """Stop and delete a repeating job. Jobs it already queued are left alone."""
+        with self._tx() as db:
+            self._get_sched(db, schedule_id)
+            db.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
+        return {"removed": schedule_id}
+
+    def repeat_run(self, schedule_id: str) -> dict:
+        """Queue one job from this schedule now. The schedule's own timing doesn't move."""
+        t = now()
+        with self._tx() as db:
+            s = self._get_sched(db, schedule_id)
+            job = self._job_from_schedule(db, s, t, manual=True)
+            if not job.get("deduplicated"):
+                db.execute("UPDATE schedules SET last_run_at = ? WHERE id = ?", (t, schedule_id))
+        return job
+
     # ── working ────────────────────────────────────────────────────────────────
 
     def claim(self, worker: str, caps=None, queues=None, min_priority=0,
@@ -514,6 +707,7 @@ class Hopper:
         t = now()
         with self._tx() as db:
             self._reap(db)
+            self._materialize(db)
             self._seen(db, worker, caps=caps, queues=queues)
             q_marks = ",".join("?" * len(queues))
             sql = f"""
@@ -730,6 +924,7 @@ class Hopper:
     def stats(self) -> dict:
         with self._tx() as db:
             reaped = self._reap(db)
+            self._materialize(db)
         out = {"queues": {}, "reaped": reaped}
         for r in self._db.execute("SELECT queue, status, COUNT(*) n FROM jobs GROUP BY queue, status"):
             out["queues"].setdefault(r["queue"], {})[r["status"]] = r["n"]

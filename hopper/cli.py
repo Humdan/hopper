@@ -13,6 +13,7 @@ from . import __version__, theme
 from .client import connect
 from .cluster import INSTALL_CMD
 from .prompt import render
+from .schedule import fmt_local, local_zone_name
 from .util import HopperError, ago, default_project, iso, priority_name
 
 STATUS_MARK = {
@@ -24,6 +25,7 @@ SAMPLE_CONFIG = """\
 # Hopper config. Every setting is optional; secrets are referenced as "env:NAME".
 # db = "~/.local/share/hopper/hopper.db"
 # history_days = 30              # finished jobs are trimmed after this (hop gc)
+# timezone = "America/Chicago"   # clock times for repeating jobs (default: this machine's zone)
 
 # [queues.default]
 # require_evidence = false       # refuse `hop done` without --evidence
@@ -192,6 +194,91 @@ def _print_job(job: dict, events=None) -> None:
                   + (f" {json.dumps(extra)}" if extra else ""))
 
 
+def _repeat_line(s: dict) -> str:
+    state = "" if s["enabled"] else "  [paused]"
+    return (f"{s['id']}  {s['spec']:<16} {s['title'][:50]:<50} next {fmt_local(s['next_run_at'], s['tz'])}"
+            f"{state}")
+
+
+def _add_repeating(hop, a) -> int:
+    """`hop add ... --every SPEC`: create a repeating job instead of queuing one."""
+    clash = [flag for flag, on in (("--at", a.not_before), ("--after", a.after), ("--key", a.key)) if on]
+    if clash:
+        raise HopperError(f"{clash[0]} can't be combined with --every: a repeating job queues a fresh "
+                          "job on each slot and names it by the slot, so a start time, dependencies "
+                          "or a custom key don't apply")
+    typed = {}
+    if a.type:
+        from .media import job_input
+        typed = {"type": a.type, "input": job_input(a.type, a.title, _read_text(a.body) or "", a.file)}
+    from .config import load
+    s = hop.repeat_add(title=a.title, body=_read_text(a.body) or "", done_when=a.done_when, **typed,
+                       every=a.every, priority=a.priority, queue=a.queue, requires=_csv(a.requires),
+                       tags=_csv(a.tags), reply_to=a.reply_to, timeout=a.timeout, max_attempts=a.attempts,
+                       project=a.project or default_project(), tz=a.tz or load().timezone or local_zone_name(),
+                       source=a.source or os.environ.get("HOPPER_SOURCE") or _default_worker(),
+                       allow_overlap=a.overlap, run_now=a.now)
+    if a.json:
+        _dump(s)
+        return 0
+    print(f"{s['id']}  repeats {s['spec']} ({s['tz']}), next run {fmt_local(s['next_run_at'], s['tz'])}")
+    if s.get("job"):
+        print(f"queued now: {s['job']['id']}")
+    for w in s.get("warnings", []):
+        print(f"warning: {w}", file=sys.stderr)
+    return 0
+
+
+def _repeat_cmd(hop, a) -> int:
+    if a.action == "ls":
+        items = hop.repeat_list()
+        if a.json:
+            _dump(items)
+        elif not items:
+            print("no repeating jobs (create one with: hop add \"title\" --every daily@07:00)")
+        else:
+            for s in items:
+                print(_repeat_line(s))
+        return 0
+    if a.action == "show":
+        s = hop.repeat_show(schedule_id=a.schedule_id)
+        if a.json:
+            _dump(s)
+            return 0
+        print(_repeat_line(s))
+        print(f"  queue {s['queue']} · priority {s['priority']} ({priority_name(s['priority'])}) · "
+              f"zone {s['tz']} · {'may overlap' if s['allow_overlap'] else 'skips a slot while the last run is open'}")
+        for label, key in (("project", "project"), ("source", "source"), ("reply to", "reply_to")):
+            if s.get(key):
+                print(f"  {label}: {s[key]}")
+        if s.get("requires"):
+            print(f"  requires: {', '.join(s['requires'])}")
+        if s.get("tags"):
+            print(f"  tags: {', '.join(s['tags'])}")
+        print(f"  last run: {fmt_local(s['last_run_at'], s['tz'])}")
+        if s.get("body"):
+            print("\n" + s["body"].rstrip())
+        if s.get("done_when"):
+            print(f"\nDone when: {s['done_when']}")
+        if s.get("recent_jobs"):
+            print("\nRecent jobs:")
+            for j in s["recent_jobs"]:
+                print(f"  {STATUS_MARK.get(j['status'], '?')} {j['id']}  {j['status']:<11} {ago(j['created_at'])} ago")
+        return 0
+    if a.action == "run":
+        job = hop.repeat_run(schedule_id=a.schedule_id)
+        print(f"{job['id']}" + (" (already queued; that slot's job is still open)" if job.get("deduplicated") else ""))
+        return 0
+    if a.action == "rm":
+        hop.repeat_remove(schedule_id=a.schedule_id)
+        print(f"removed {a.schedule_id}")
+        return 0
+    s = hop.repeat_pause(schedule_id=a.schedule_id) if a.action == "pause" else hop.repeat_resume(
+        schedule_id=a.schedule_id)
+    print(_repeat_line(s))
+    return 0
+
+
 def _done_usage(a) -> dict | None:
     usage = {"cost_usd": a.cost, "input_tokens": a.tokens_in, "output_tokens": a.tokens_out,
              "model": a.model}
@@ -261,7 +348,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--type", help="built-in media job: transcribe, speak, describe, image "
                                    "(the title is the prompt/text; --file is the input)")
     sp.add_argument("--file", action="append", default=[], help="input file for a typed job (repeatable)")
+    sp.add_argument("--every", metavar="SPEC",
+                    help="repeat instead of queuing once: daily@07:00, weekdays@07:00, mon,thu@09:30, "
+                         "hourly, or an interval like 15m, 2h, 1d (see `hop repeat`)")
+    sp.add_argument("--tz", help="time zone for --every clock times (default: config timezone, else this machine's)")
+    sp.add_argument("--now", action="store_true", help="with --every: also queue one job right away")
+    sp.add_argument("--overlap", action="store_true",
+                    help="with --every: queue a new job even if the last one is still open")
     sp.add_argument("--json", action="store_true")
+
+    sp = cmd("repeat", "manage repeating jobs (create one with `hop add ... --every SPEC`)")
+    rep = sp.add_subparsers(dest="action", metavar="action", required=True)
+    r = rep.add_parser("ls", help="list repeating jobs")
+    r.add_argument("--json", action="store_true")
+    r = rep.add_parser("show", help="show one repeating job and its recent runs")
+    r.add_argument("schedule_id")
+    r.add_argument("--json", action="store_true")
+    for name, text in (("pause", "stop queuing jobs until resumed"),
+                       ("resume", "start again from the next slot (missed slots are not made up)"),
+                       ("rm", "delete it; jobs it already queued stay"),
+                       ("run", "queue one job from it now, without moving its schedule")):
+        r = rep.add_parser(name, help=text)
+        r.add_argument("schedule_id")
 
     sp = cmd("ls", "list jobs (open ones by default)")
     sp.add_argument("-s", "--status", default="open", help="open, all, or a status (comma-separated)")
@@ -595,6 +703,14 @@ def _run(a) -> int:
             print(theme.ok(f"wrote sample config {theme.dim(path)}"))
         print(theme.ok(f"database ready {theme.dim(hop.db_path)}"))
         return 0
+
+    if a.cmd == "add" and a.every:
+        return _add_repeating(hop, a)
+    if a.cmd == "add" and (a.tz or a.now or a.overlap):
+        raise HopperError("--tz, --now and --overlap only make sense together with --every")
+
+    if a.cmd == "repeat":
+        return _repeat_cmd(hop, a)
 
     if a.cmd == "add":
         typed = {}

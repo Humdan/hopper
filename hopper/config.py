@@ -52,6 +52,7 @@ class Config:
     path: str | None = None
     db: str = field(default_factory=_default_db_path)
     history_days: float = 30.0
+    timezone: str = ""                           # default zone for repeating jobs; empty = this machine's
     queues: dict[str, QueuePolicy] = field(default_factory=dict)
     tokens: list[Token] = field(default_factory=list)
     hooks: dict[str, list[str]] = field(default_factory=dict)
@@ -81,6 +82,7 @@ def load(path: str | None = None) -> Config:
     cfg = Config(path=path)
     cfg.db = expand(os.environ.get("HOPPER_DB") or raw.get("db") or cfg.db)
     cfg.history_days = float(raw.get("history_days", cfg.history_days))
+    cfg.timezone = str(raw.get("timezone") or "")
     cfg.file_dir = expand(raw.get("sinks", {}).get("file", {}).get("dir")
                           or os.path.join(os.path.dirname(cfg.db), "notices"))
 
